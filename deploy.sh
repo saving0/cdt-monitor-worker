@@ -16,6 +16,8 @@ err()   { echo -e "${RED}✘${NC} $1"; exit 1; }
 
 DB_NAME="cdt_monitor"
 
+npm ci --no-audit --no-fund
+
 # ---------- 1. 登录检查 ----------
 echo -e "${BOLD}[1/3] 检查 Cloudflare 登录状态...${NC}"
 if ! npx wrangler whoami >/dev/null 2>&1; then

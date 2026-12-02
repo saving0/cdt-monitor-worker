@@ -1,6 +1,8 @@
 /**
  * D1 数据访问层 — 对应原版 Database.php + ConfigManager.php
  */
+import { CredentialCipher, secretSettings } from './security';
+import { validatePolicy } from './schedule';
 import type { Account } from './aliyun';
 
 export interface Prepared {
@@ -19,6 +21,7 @@ const now = () => Math.floor(Date.now() / 1000);
 
 /** 建表语句（与 schema.sql 一致，运行时自动执行） */
 const SCHEMA_STATEMENTS = [
+
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)`,
   `CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,19 +76,29 @@ const SCHEMA_STATEMENTS = [
     updated_at INTEGER NOT NULL,
     UNIQUE(account_id, cache_type, billing_cycle)
   )`,
+  `CREATE TABLE IF NOT EXISTS account_network (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, public_ip TEXT NOT NULL DEFAULT '', public_ipv6 TEXT NOT NULL DEFAULT '')`,
+  `CREATE TABLE IF NOT EXISTS widget_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, can_control INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS widget_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_widget_jobs_time ON widget_jobs(created_at)`,
+  `CREATE TABLE IF NOT EXISTS cron_events (name TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_cron_events_time ON cron_events(expires_at)`,
+  `CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS account_policy (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, data TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, label TEXT NOT NULL, public_key TEXT NOT NULL, counter INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, challenge TEXT NOT NULL, purpose TEXT NOT NULL, owner TEXT NOT NULL, label TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_challenge_owner ON passkey_challenges(owner,expires_at)`,
+  `CREATE TABLE IF NOT EXISTS monitor_lease (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
 ];
 
 export class Store {
-  constructor(public db: Db) {}
+  readonly cipher: CredentialCipher;
+  constructor(public db: Db, encryptionKey?: string) { this.cipher = new CredentialCipher(encryptionKey); }
 
   /** 幂等建表（isolate 级缓存，成功后才标记，失败下次请求自动重试） */
   async ensureSchema(): Promise<void> {
     const g = globalThis as any;
     if (g.__CDT_SCHEMA_READY__) return;
-    // 逐条执行（D1 对 DDL 的 batch 支持不保证，逐条最稳）
-    for (const sql of SCHEMA_STATEMENTS) {
-      await this.db.prepare(sql).run();
-    }
+    await this.db.batch(SCHEMA_STATEMENTS.map(sql => this.db.prepare(sql)));
     g.__CDT_SCHEMA_READY__ = true;
   }
 
@@ -101,7 +114,7 @@ export class Store {
   async getAllSettings(): Promise<Record<string, string>> {
     const { results } = await this.db.prepare('SELECT key, value FROM settings').all<{ key: string; value: string }>();
     const out: Record<string, string> = {};
-    for (const r of results) out[r.key] = r.value;
+    for (const r of results) out[r.key] = secretSettings.has(r.key) ? await this.cipher.open(r.value) : r.value;
     return out;
   }
 
@@ -122,27 +135,31 @@ export class Store {
   }
 
   isInitialized(settings: Record<string, string>): boolean {
-    return !!settings['admin_password'];
+    return !!(settings.admin_password_hash || settings.admin_password);
   }
 
   // ============ accounts ============
   async getAccounts(): Promise<Account[]> {
-    const { results } = await this.db.prepare('SELECT * FROM accounts ORDER BY id ASC').all<any>();
-    return results.map((r) => ({
+    const { results } = await this.db.prepare('SELECT a.*, n.public_ip, n.public_ipv6, p.data AS policy FROM accounts a LEFT JOIN account_network n ON n.account_id=a.id LEFT JOIN account_policy p ON p.account_id=a.id ORDER BY a.id ASC').all<any>();
+    return Promise.all(results.map(async (r) => ({
       ...r,
+      access_key_secret: await this.cipher.open(r.access_key_secret),
+      policy: JSON.parse(r.policy || '{}'),
       schedule_enabled: Number(r.schedule_enabled) || 0,
       max_traffic: Number(r.max_traffic) || 0,
       traffic_used: Number(r.traffic_used) || 0,
       updated_at: Number(r.updated_at) || 0,
       last_keep_alive_at: Number(r.last_keep_alive_at) || 0,
-    }));
+    })));
   }
 
   async getAccountById(id: number): Promise<Account | null> {
-    const row = await this.db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first<any>();
+    const row = await this.db.prepare('SELECT a.*, n.public_ip, n.public_ipv6, p.data AS policy FROM accounts a LEFT JOIN account_network n ON n.account_id=a.id LEFT JOIN account_policy p ON p.account_id=a.id WHERE a.id = ?').bind(id).first<any>();
     if (!row) return null;
     return {
       ...row,
+      access_key_secret: await this.cipher.open(row.access_key_secret),
+      policy: JSON.parse(row.policy || '{}'),
       schedule_enabled: Number(row.schedule_enabled) || 0,
       max_traffic: Number(row.max_traffic) || 0,
       traffic_used: Number(row.traffic_used) || 0,
@@ -152,7 +169,7 @@ export class Store {
   }
 
   /** 配置全量保存：账号增量同步（对应 updateConfig 的账号部分） */
-  async syncAccounts(newAccounts: any[]): Promise<void> {
+  async accountStatements(newAccounts: any[]): Promise<Prepared[]> {
     const existing = await this.getAccounts();
     const existingMap = new Map<string, number>();
     for (const row of existing) {
@@ -160,12 +177,20 @@ export class Store {
       existingMap.set(key, row.id);
     }
     const keptIds: number[] = [];
+    const seen = new Set<string>();
     const stmts = [];
 
     for (const acc of newAccounts) {
       const compositeKey = `${acc.AccessKeyId}|${acc.regionId}|${acc.instanceId || ''}`;
+      if (!acc.AccessKeyId || !/^[a-z0-9-]+$/.test(acc.regionId) || !Number.isFinite(Number(acc.maxTraffic)) || Number(acc.maxTraffic) < 0) {
+        throw new Error('请检查账号、区域和流量上限');
+      }
+      if (seen.has(compositeKey)) throw new Error('配置中存在重复实例');
+      seen.add(compositeKey);
+      const secret = acc.AccessKeySecret || existing.find(row => row.id === existingMap.get(compositeKey))?.access_key_secret;
+      if (!secret) throw new Error('新增账号必须填写 AccessKey Secret');
       const params = [
-        acc.AccessKeySecret,
+        await this.cipher.seal(secret),
         acc.regionId,
         acc.instanceId || '',
         acc.maxTraffic,
@@ -197,6 +222,11 @@ export class Store {
             .bind(acc.AccessKeyId, ...params),
         );
       }
+      const policy = acc.policy || {};
+      validatePolicy(policy);
+      stmts.push(this.db.prepare(
+        "INSERT OR REPLACE INTO account_policy(account_id,data) SELECT id,? FROM accounts WHERE access_key_id=? AND region_id=? AND instance_id=?"
+      ).bind(JSON.stringify(policy), acc.AccessKeyId, acc.regionId, acc.instanceId || ''));
     }
 
     const deleteIds = [...existingMap.values()].filter((id) => !keptIds.includes(id));
@@ -205,7 +235,7 @@ export class Store {
       stmts.push(this.db.prepare(`DELETE FROM accounts WHERE id IN (${ph})`).bind(...deleteIds));
     }
 
-    if (stmts.length) await this.db.batch(stmts);
+    return stmts;
   }
 
   async updateAccountStatus(id: number, traffic: number, status: string, updatedAt: number): Promise<void> {

@@ -3,7 +3,10 @@
  * 对应原版 AliyunService.php，使用标准 RPC 签名 V1 (HMAC-SHA1)
  */
 
+import type { Policy } from './schedule';
+
 export interface Account {
+  policy: Policy;
   id: number;
   access_key_id: string;
   access_key_secret: string;
@@ -15,6 +18,8 @@ export interface Account {
   stop_time: string;
   traffic_used: number;
   instance_status: string;
+  public_ip?: string;
+  public_ipv6?: string;
   updated_at: number;
   last_keep_alive_at: number;
   remark: string;
@@ -53,6 +58,36 @@ async function hmacSha1(key: string, data: string): Promise<string> {
   return btoa(String.fromCharCode(...new Uint8Array(sig)));
 }
 
+function items(value: any): any[] {
+  if (Array.isArray(value)) return value;
+  if (Array.isArray(value?.Item)) return value.Item;
+  return value?.Item && typeof value.Item === 'object' ? [value.Item] : [];
+}
+
+function trafficDetails(response: any): any[] {
+  const direct = items(response.TrafficDetails);
+  return direct.length ? direct : items(response.Data?.TrafficDetails);
+}
+
+function firstAddress(value: any): string {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) return value.map(firstAddress).find(Boolean) || '';
+  if (!value || typeof value !== 'object') return '';
+  return firstAddress(value.IpAddress) || firstAddress(value.Ipv6Address) || firstAddress(value.Address);
+}
+
+function interfaceIPv6(interfaces: any[]): string {
+  for (const primary of [true, false]) {
+    for (const nic of interfaces) {
+      if (!nic || (nic.Type === 'Primary') !== primary) continue;
+      const addresses = items(nic.Ipv6Sets?.Ipv6Set);
+      const ip = firstAddress(addresses.find(entry => entry.Primary === true)) || firstAddress(addresses);
+      if (ip) return ip;
+    }
+  }
+  return '';
+}
+
 /** 指数退避重试（对应原版 executeWithRetry） */
 async function executeWithRetry<T>(
   fn: () => Promise<T>,
@@ -65,11 +100,10 @@ async function executeWithRetry<T>(
     } catch (e: any) {
       lastErr = e;
       const code = String(e?.Code || e?.code || '');
-      const isThrottling = /throttling/i.test(code);
-      // 4xx 且非流控：直接抛出（如 AccessKey 错误）
-      if (!isThrottling && (e?.statusCode >= 400 && e?.statusCode < 500)) {
-        throw e;
-      }
+      const message = (code + String(e?.message || '')).toLowerCase().replace(/\s/g, '');
+      const clockError = message.includes('timestamp') && /expired|notsupplied|missing/.test(message);
+      if (e?.statusCode && e.statusCode < 500 && e.statusCode !== 429 &&
+          !/throttl/i.test(code) && !clockError && code !== 'EmptyTrafficDetails') throw e;
       if (attempt < maxRetries - 1) {
         const base = Math.pow(2, attempt + 1) * 1000;
         const wait = base + Math.random() * 500;
@@ -81,7 +115,10 @@ async function executeWithRetry<T>(
 }
 
 export class AliyunClient {
+  private trafficCache = new Map<string, { value: number; at: number }>();
+
   async rpc(req: RpcRequest, accessKeyId: string, accessKeySecret: string): Promise<any> {
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.aliyuncs\.com$/.test(req.host)) throw new Error('无效的阿里云端点');
     return executeWithRetry(async () => {
       const params: Record<string, string> = {
         AccessKeyId: accessKeyId,
@@ -112,6 +149,7 @@ export class AliyunClient {
       const timer = setTimeout(() => controller.abort(), req.timeout || 10000);
 
       let resp: Response;
+      let text: string;
       try {
         resp = await fetch(`https://${req.host}/`, {
           method: 'POST',
@@ -119,16 +157,17 @@ export class AliyunClient {
           body,
           signal: controller.signal,
         });
+        text = await resp.text();
       } finally {
         clearTimeout(timer);
       }
 
-      const text = await resp.text();
+
       let json: any = {};
       try {
         json = JSON.parse(text);
       } catch {
-        throw new Error(`Aliyun API 非 JSON 响应 (${resp.status}): ${text.slice(0, 200)}`);
+        throw Object.assign(new Error(`Aliyun API 非 JSON 响应 (${resp.status})`), { statusCode: resp.status });
       }
 
       // BSS 等 API 成功响应也带 Code 字段（如 Code:"Success", Message:"Successful!"），
@@ -137,13 +176,15 @@ export class AliyunClient {
       const okCode =
         code === undefined ||
         code === null ||
-        String(code).toUpperCase() === 'SUCCESS' ||
-        String(code) === '200';
+        /^(success|ok|200)$/i.test(String(code).trim());
       if (!resp.ok || !okCode) {
         const err: any = new Error(json.Message || `HTTP ${resp.status}`);
         err.Code = code;
         err.statusCode = resp.status;
         throw err;
+      }
+      if (req.action === 'ListCdtInternetTraffic' && !trafficDetails(json).length) {
+        throw Object.assign(new Error('阿里云未返回流量明细'), { Code: 'EmptyTrafficDetails' });
       }
       return json;
     });
@@ -155,6 +196,9 @@ export class AliyunClient {
 
   /** 获取 CDT 流量 (GB)。国内/海外流量按目标实例区域属性过滤 */
   async getTraffic(account: Account): Promise<number> {
+    const cacheKey = account.access_key_id + ':' + this.isOverseas(account.region_id);
+    const cached = this.trafficCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 45000) return cached.value;
     const result = await this.rpc(
       {
         product: 'CDT',
@@ -167,10 +211,7 @@ export class AliyunClient {
       account.access_key_secret,
     );
 
-    const details = result.TrafficDetails || [];
-    if (!details.length && !result.TrafficDetails) {
-      throw new Error('API 响应缺少 TrafficDetails 字段');
-    }
+    const details = trafficDetails(result);
     const isTargetOverseas = this.isOverseas(account.region_id);
     let total = 0;
     for (const d of details) {
@@ -179,7 +220,10 @@ export class AliyunClient {
         total += Number(d.Traffic || 0);
       }
     }
-    return total / (1024 * 1024 * 1024);
+    const value = total / (1024 * 1024 * 1024);
+    if (!Number.isFinite(value)) throw new Error('阿里云返回无效的流量');
+    this.trafficCache.set(cacheKey, { at: Date.now(), value });
+    return value;
   }
 
   /** 获取 ECS 实例状态 */
@@ -203,6 +247,46 @@ export class AliyunClient {
     const status = result.InstanceStatuses?.InstanceStatus?.[0]?.Status;
     if (!status) throw new Error('API 响应未找到实例状态 (请检查 Instance ID)');
     return status;
+  }
+
+  async getInstanceDetails(account: Account) {
+    const query = (action: string, params: Record<string, string>, timeout = 10000) =>
+      this.rpc({ product: 'Ecs', action, version: '2014-05-26', host: `ecs.${account.region_id}.aliyuncs.com`,
+        regionId: account.region_id, query: params, timeout }, account.access_key_id, account.access_key_secret);
+    const response = await query('DescribeInstances', {
+      InstanceIds: JSON.stringify([account.instance_id]), 'AdditionalAttributes.1': 'NETWORK_PRIMARY_ENI_IP',
+    });
+    const raw = response.Instances?.Instance;
+    const instance = Array.isArray(raw) ? raw.find(item => item.InstanceId === account.instance_id) : raw;
+    if (!instance?.Status || (instance.InstanceId && instance.InstanceId !== account.instance_id)) {
+      throw new Error('未找到目标实例');
+    }
+    const publicIP = firstAddress(instance.EipAddress) || firstAddress(instance.PublicIpAddress);
+    let ipv6: string | null = firstAddress(instance.Ipv6Address) || firstAddress(instance.Ipv6Addresses)
+      || interfaceIPv6([...items(instance.NetworkInterface), ...items(instance.NetworkInterfaces?.NetworkInterface)]);
+    let warning = '';
+    if (!ipv6) {
+      try {
+        const interfaces: any[] = [];
+        const seen = new Set<string>();
+        let token = '';
+        do {
+          const page = await query('DescribeNetworkInterfaces', { InstanceId: account.instance_id,
+            MaxResults: '100', ...(token ? { NextToken: token } : {}) }, 3000);
+          const entries = page.NetworkInterfaceSets?.NetworkInterfaceSet;
+          if (!Array.isArray(entries)) throw new Error('网卡响应格式无效');
+          interfaces.push(...entries.filter(nic => !nic.InstanceId || nic.InstanceId === account.instance_id));
+          token = page.NextToken || '';
+          if (token && seen.has(token)) throw new Error('网卡分页标记重复');
+          seen.add(token);
+        } while (token);
+        ipv6 = interfaceIPv6(interfaces);
+      } catch (err: any) {
+        warning = 'ecs:DescribeNetworkInterfaces: ' + (err?.Code || err?.message || '查询失败');
+        ipv6 = null;
+      }
+    }
+    return { status: String(instance.Status), publicIP, ipv6, warning };
   }
 
   /** 控制实例开关机 */
@@ -275,9 +359,9 @@ export class AliyunClient {
       account.access_key_secret,
     );
 
-    const items = result.Data?.Items || [];
+    const billItems = items(result.Data?.Items);
     let total = 0;
-    const details = items.map((item: any) => {
+    const details = billItems.map((item: any) => {
       const cost = Number(item.PretaxAmount || 0);
       total += cost;
       return {

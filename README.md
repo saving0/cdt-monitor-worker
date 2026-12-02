@@ -1,9 +1,9 @@
 # CDT-Monitor Worker ☁️
 
 > [wang4386/CDT-Monitor](https://github.com/wang4386/CDT-Monitor) 的 **Cloudflare Workers 移植版**
-> 阿里云 CDT 流量监控与自动化熔断工具，完整保留原版全部功能，零服务器成本部署。
+> 阿里云 CDT 流量监控与自动化熔断工具，使用 Cloudflare D1 和每分钟 Cron，零服务器成本部署。
 
-## 功能（与原版 100% 对齐）
+## 功能
 
 - ✅ **多账号聚合监控** — 统一面板管理多个阿里云账号 CDT 流量与 ECS 实例状态
 - ✅ **流量熔断** — 阈值自定义（默认 95%），超限自动停机（普通/节省停机）或仅告警
@@ -13,12 +13,22 @@
 - ✅ **费用分析** — 余额 + 实例当月账单（BSS API，带 6 小时缓存）
 - ✅ **历史图表** — 近 24 小时曲线 + 近 30 天柱状图（ECharts）
 - ✅ **系统日志** — 动作日志 / 心跳日志双 Tab，自动清理
-- ✅ **登录保护** — HMAC 签名会话 Cookie + IP 失败锁定（15 分钟 5 次）
-- ✅ **前端面板** — 原版 Vue + Tailwind 面板，未改动一行 UI 逻辑
+- ✅ **登录保护** — D1 服务端会话、PBKDF2 密码哈希、通行密钥 + IP 失败锁定（15 分钟 5 次）
+- ✅ **前端面板** — Workers 版 Vue + Tailwind 管理界面
+
+### 上游适配
+
+本版对照 [CDT-Monitor 的 7237a9d](https://github.com/wang4386/CDT-Monitor/tree/7237a9d512d2bba4b73686316ce3e45d1b96b19b) 移植。状态页面只读取 D1，定时任务和手动刷新负责更新阿里云数据。管理员可查看公网 IPv4/IPv6，IPv6 网卡回退查询需要 RAM 权限 `ecs:DescribeNetworkInterfaces`。全局及单实例支持日报，定时开关机支持北京时间的五字段 Cron 和 10 分钟补偿。
+
+**Android 小组件**　在系统配置创建 API Key，复制到[上游客户端](https://github.com/wang4386/CDT-Monitor/releases)。站点地址填写 Worker 的 HTTPS 地址。新密钥默认为只读，勾选实例控制可开启刷新和开关机权限。密钥可以逐个撤销。
+
+**升级**　首次请求自动扩展已有 D1 表结构。升级后请使用原密码重新登录，首次成功登录会迁移旧密码。已保存的密钥在配置表单留空即可沿用。通行密钥需在同一个 HTTPS 域名上登记和使用。
+
+**D1 凭据加密**　可为 Worker 配置 Secret `CDT_ENCRYPTION_KEY`（使用 `openssl rand -base64 32` 生成）。设置后保存一次面板配置，现有阿里云和通知密钥会用 AES-256-GCM 写入 D1。请妥善保存该密钥，已加密的数据依赖同一密钥读取。
 
 ## 架构对比
 
-| | 原版 (PHP) | 本版 (Workers) |
+| | 早期原版 (PHP) | 本版 (Workers) |
 |---|---|---|
 | 运行环境 | PHP 8 + Nginx + Composer | **Cloudflare Workers（免费额度）** |
 | 存储 | SQLite 文件 | **D1 数据库** |
@@ -35,7 +45,7 @@
 
 1. **连接仓库**
    - Dashboard → Workers & Pages → **Create** → **Workers** → **Deploy with Git**
-   - 授权 GitHub → 选择 `kfqkfy/cdt-monitor-worker` → 分支 `main`
+   - 授权 GitHub → 选择 `saving0/cdt-monitor-worker` → 分支 `main`
    - 构建/部署命令保持默认（`npm run deploy`）
 2. **添加 Cron 触发器**（监控需要，可选但建议）
    - **Settings** → **Triggers** → **Cron Triggers** → `* * * * *`
@@ -50,10 +60,10 @@
 
 ### 🚀 方式二：一键脚本（全自动）
 
-只需 Node.js 18+，一条命令：
+只需 Node.js 22+，一条命令：
 
 ```bash
-git clone git@github.com:kfqkfy/cdt-monitor-worker.git
+git clone git@github.com:saving0/cdt-monitor-worker.git
 cd cdt-monitor-worker
 ./deploy.sh
 ```
@@ -62,12 +72,12 @@ cd cdt-monitor-worker
 
 ### 方式三：Deploy Button（一次性部署，仅适合尝鲜）
 
-[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/kfqkfy/cdt-monitor-worker)
+[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/saving0/cdt-monitor-worker)
 
 点击按钮 → 授权 → 按引导创建资源并部署。⚠️ 每次部署独立，**代码更新不会自动重新部署**，且需要手动处理 D1 绑定，长期使用请用方式一或方式二。
 
 ```bash
-git clone git@github.com:kfqkfy/cdt-monitor-worker.git
+git clone git@github.com:saving0/cdt-monitor-worker.git
 cd cdt-monitor-worker
 npm install
 npx wrangler d1 create cdt_monitor        # 把输出的 database_id 填入 wrangler.toml

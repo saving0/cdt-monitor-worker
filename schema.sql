@@ -64,3 +64,16 @@ CREATE TABLE IF NOT EXISTS billing_cache (
   updated_at INTEGER NOT NULL,
   UNIQUE(account_id, cache_type, billing_cycle)
 );
+
+CREATE TABLE IF NOT EXISTS account_network (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, public_ip TEXT NOT NULL DEFAULT '', public_ipv6 TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS widget_keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, can_control INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS widget_jobs (id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_widget_jobs_time ON widget_jobs(created_at);
+CREATE TABLE IF NOT EXISTS cron_events (name TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_cron_events_time ON cron_events(expires_at);
+CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS account_policy (account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, label TEXT NOT NULL, public_key TEXT NOT NULL, counter INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, challenge TEXT NOT NULL, purpose TEXT NOT NULL, owner TEXT NOT NULL, label TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_challenge_owner ON passkey_challenges(owner,expires_at);
+CREATE TABLE IF NOT EXISTS monitor_lease (name TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at INTEGER NOT NULL);

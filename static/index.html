@@ -132,6 +132,9 @@
                 <p class="text-xs font-semibold tracking-widest text-gray-400 uppercase mt-1">Status & Control</p>
             </div>
 
+            <button v-if="isAdmin && statusData.length" @click="refreshAll" :disabled="bulkRefreshing">
+                {{ bulkRefreshing ? '正在刷新…' : '刷新全部' }}
+            </button>
             <button v-if="initialized && !checkingLogin && !criticalError" @click="toggleAdmin"
                 class="tap-effect px-5 py-2 rounded-full text-sm font-medium transition-all duration-300"
                 :class="isAdmin ? 'bg-[#1C1C1E] text-white shadow-lg' : 'bg-white text-gray-600 shadow-sm border border-gray-200'">
@@ -214,6 +217,12 @@
                                     item.cost.balance }}</span></span>
                         </span>
                         <span v-else class="text-[10px] text-gray-400">{{ item.cost.error }}</span>
+                    </div>
+                    <div v-if="isAdmin && item.public_ip" class="flex justify-between items-center text-sm">
+                        <span>公网 IPv4</span><code>{{ item.public_ip }}</code>
+                    </div>
+                    <div v-if="isAdmin && item.public_ipv6" class="text-sm">
+                        <span>公网 IPv6</span> <code style="overflow-wrap:anywhere">{{ item.public_ipv6 }}</code>
                     </div>
                     <div v-if="item.remark" class="flex justify-between items-center">
                         <span class="text-sm font-medium text-gray-500">备注</span>
@@ -362,6 +371,7 @@
                 <h2 class="text-2xl font-bold mb-6 text-center">管理员验证</h2>
                 <input type="password" v-model="passwordInput" placeholder="请输入配置密码"
                     class="w-full glass-input px-4 py-3 rounded-xl border border-transparent focus:outline-none transition-all text-center text-lg mb-6">
+                <button v-if="supportsPasskey" type="button" @click="usePasskey(false)">使用通行密钥登录</button>
                 <button @click="performLogin"
                     class="w-full bg-[#1C1C1E] text-white py-3 rounded-2xl font-semibold tap-effect shadow-lg">解锁控制台</button>
             </div>
@@ -378,7 +388,7 @@
                     <div class="space-y-2">
                         <label class="text-xs font-bold text-gray-500 ml-2 uppercase tracking-wider">设置管理员密码 <span
                                 class="text-red-500">*</span></label>
-                        <input type="text" v-model="setupData.admin_password" placeholder="用于登录后台管理"
+                        <input type="password" autocomplete="new-password" v-model="setupData.admin_password" placeholder="用于登录后台管理"
                             class="w-full glass-input rounded-2xl px-5 py-3 text-base focus:ring-2 focus:ring-gray-200 focus:bg-white transition-all">
                     </div>
                     <div class="grid grid-cols-2 gap-4">
@@ -410,14 +420,39 @@
                 <div class="h-px bg-gray-300 flex-1"></div>
             </div>
 
+            <section class="glass-panel rounded-[32px] p-6 space-y-4">
+                <div v-if="supportsPasskey" class="space-y-1">
+                    <h3 class="font-bold">管理员通行密钥</h3>
+                    <div v-for="key in passkeys" :key="key.id">{{ key.label }} <button @click="removePasskey(key)">移除</button></div>
+                    <button @click="usePasskey(true)">登记此设备</button>
+                </div>
+                <h3 class="font-bold">小组件 API Key</h3>
+                <div v-for="key in widgetKeys" :key="key.id" class="flex gap-2 items-center">
+                    <span>{{ key.name }} · {{ key.can_control ? '读取与实例控制' : '只读' }}</span>
+                    <button type="button" @click="revokeKey(key)">撤销</button>
+                </div>
+                <div class="flex gap-2 items-center" style="flex-wrap:wrap">
+                    <input v-model.trim="keyName" class="glass-input rounded-xl px-4 py-2" placeholder="设备名称" aria-label="设备名称">
+                    <label><input type="checkbox" v-model="keyControl"> 允许实例控制</label>
+                    <button type="button" @click="createKey" :disabled="!keyName">创建密钥</button>
+                </div>
+                <label v-if="newKey">复制到小组件，此密钥只显示一次
+                    <input class="w-full glass-input rounded-xl px-4 py-2" readonly :value="newKey" @focus="$event.target.select()">
+                </label>
+            </section>
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
                 <div class="lg:col-span-1 space-y-8">
                     <div class="glass-panel rounded-[32px] p-6 overflow-visible z-20">
                         <h3 class="text-sm font-bold uppercase tracking-widest text-gray-400 mb-4">全局设置</h3>
                         <div class="space-y-4">
                             <div class="space-y-1">
+                                <label><input type="checkbox" v-model="config.enable_daily_report"> 每日流量报告</label>
+                                <button type="button" @click="testReport">试发日报</button>
+                                <input v-if="config.enable_daily_report" v-model="config.daily_report_time" type="time" aria-label="日报时间（北京时间）">
+                            </div>
+                            <div class="space-y-1">
                                 <label class="text-xs font-medium text-gray-500 ml-2">管理员密码</label>
-                                <input v-model="config.admin_password" type="text"
+                                <input v-model="config.admin_password" type="password" autocomplete="new-password" placeholder="留空沿用现有密码"
                                     class="w-full glass-input rounded-xl px-4 py-2 text-sm">
                             </div>
                             <div class="space-y-1">
@@ -428,15 +463,9 @@
 
                             <div class="space-y-1">
                                 <label class="text-xs font-medium text-gray-500 ml-2">接口调用频率</label>
-                                <select v-model.number="config.api_interval"
-                                    class="w-full glass-input rounded-xl px-4 py-2 text-sm appearance-none cursor-pointer">
-                                    <option value="60">1 分钟 (高频)</option>
-                                    <option value="180">3 分钟</option>
-                                    <option value="300">5 分钟</option>
-                                    <option value="600">10 分钟 (默认)</option>
-                                    <option value="1800">30 分钟 (低频)</option>
-                                </select>
-                                <p class="text-[10px] text-gray-400 px-2 mt-1">控制更新状态和流量的频率。开关机操作触发时会自动加速至 1 分钟。</p>
+                                <input v-model.number="config.api_interval" type="number" min="30" max="86400"
+                                    class="w-full glass-input rounded-xl px-4 py-2 text-sm" aria-label="接口调用间隔（秒）">
+                                <p class="text-[10px] text-gray-400 px-2 mt-1">单位为秒。Workers 定时触发精度为 1 分钟。</p>
                             </div>
 
                             <div class="space-y-1 relative">
@@ -806,7 +835,7 @@
                                     </div>
                                     <div class="space-y-1">
                                         <label class="text-xs font-medium text-gray-500 ml-2">AccessKey Secret</label>
-                                        <input v-model="acc.AccessKeySecret" type="password"
+                                        <input v-model="acc.AccessKeySecret" type="password" title="已有账号留空沿用密钥"
                                             class="w-full glass-input rounded-xl px-4 py-2 text-sm">
                                     </div>
                                     <div class="space-y-1">
@@ -879,7 +908,18 @@
                                         <span class="text-sm font-bold text-gray-700">启用定时开关机</span>
                                     </div>
 
-                                    <div v-if="acc.schedule && acc.schedule.enabled"
+                                    <div class="space-y-2 text-sm" v-if="acc.policy">
+                                        <label>保活 <select v-model="acc.policy.keepAlive"><option value="">沿用全局</option><option value="on">开启</option><option value="off">关闭</option></select></label>
+                                        <label>关机模式 <select v-model="acc.policy.shutdownMode"><option value="">沿用全局</option><option value="KeepCharging">普通停机</option><option value="StopCharging">节省停机</option></select></label>
+                                        <label>日报 <select v-model="acc.policy.report"><option value="">沿用全局</option><option value="on">开启</option><option value="off">关闭</option></select></label>
+                                        <input type="time" v-model="acc.policy.reportTime" aria-label="实例日报时间">
+                                        <label v-if="acc.schedule.enabled">调度 <select v-model="acc.policy.mode"><option value="simple">每日</option><option value="advanced">Cron</option></select></label>
+                                        <div v-if="acc.schedule.enabled && acc.policy.mode === 'advanced'">
+                                            <label>开机 <input v-model="acc.policy.startCron" placeholder="0 8 * * 1-5"></label> <button @click="previewCron(acc.policy.startCron)">预览开机</button>
+                                            <label>关机 <input v-model="acc.policy.stopCron" placeholder="0 22 * * 1-5"></label> <button @click="previewCron(acc.policy.stopCron)">预览关机</button>
+                                        </div>
+                                    </div>
+                                    <div v-if="acc.schedule && acc.schedule.enabled && acc.policy.mode !== 'advanced'"
                                         class="flex flex-wrap gap-4 items-center animate-fade-in">
                                         <div class="flex items-center gap-2">
                                             <span class="text-xs text-gray-500">开机时间</span>
@@ -1017,6 +1057,7 @@
         </div>
     </div>
 
+    <script src="passkeys.js"></script>
     <script src="vue.global.prod.js"></script>
     <script>
         const { createApp, ref, onMounted, onUnmounted, computed } = Vue;
@@ -1197,7 +1238,20 @@
                     }
                 };
 
-                const refreshSingle = async (id, index) => {
+                const bulkRefreshing = ref(false);
+                const refreshAll = async () => {
+                    if (bulkRefreshing.value) return;
+                    bulkRefreshing.value = true;
+                    const failures = [];
+                    try {
+                        for (const [index, row] of statusData.value.entries()) {
+                            if (!await refreshSingle(row.id, index, true)) failures.push(row.remark || row.account);
+                        }
+                        await fetchData();
+                        if (failures.length) alert('刷新失败：' + failures.join('、'));
+                    } finally { bulkRefreshing.value = false; }
+                };
+                const refreshSingle = async (id, index, bulk = false) => {
                     refreshingMap.value[index] = true;
                     try {
                         const res = await fetch('?action=refresh_account', {
@@ -1205,11 +1259,12 @@
                             body: JSON.stringify({ id: id })
                         });
                         const data = await res.json();
-                        if (data.success) {
-                            await fetchData();
-                        }
+                        if (data.success && !bulk) await fetchData();
+                        if (!bulk && (!data.success || data.billing_error)) alert(data.billing_error || data.message || '刷新失败');
+                        return data.success;
                     } catch (e) {
-                        console.error(e);
+                        if (!bulk) alert('刷新请求失败');
+                        return false;
                     } finally {
                         refreshingMap.value[index] = false;
                     }
@@ -1424,9 +1479,10 @@
 
                 const toggleAdmin = () => {
                     if (isAdmin.value) {
-                        fetch('?action=logout').then(() => {
+                        fetch('?action=logout', {method: 'POST'}).then(() => {
                             isAdmin.value = false;
                             config.value = null;
+                            newKey.value = ''; widgetKeys.value = [];
                             systemLogs.value = [];
                             stopLogPolling();
                         });
@@ -1456,7 +1512,69 @@
                     }
                 };
 
+                const supportsPasskey = !!(window.isSecureContext && window.PublicKeyCredential);
+                const passkeys = ref([]);
+                const loadPasskeys = async () => {
+                    const res = await fetch('?action=list_passkeys');
+                    if (res.ok) passkeys.value = (await res.json()).keys;
+                };
+                const postAction = async (action, payload) => {
+                    const res = await fetch('?action=' + action, {method:'POST', body:JSON.stringify(payload)});
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data.error || '请求失败');
+                    return data;
+                };
+                const usePasskey = async (register) => {
+                    try {
+                        const label = register ? prompt('设备名称') : '';
+                        if (register && !label) return;
+                        const action = register ? 'register_passkey' : 'login_passkey';
+                        const {id, options} = await postAction(action + '_begin', {label});
+                        const response = await (register ? SimpleWebAuthnBrowser.startRegistration : SimpleWebAuthnBrowser.startAuthentication)({optionsJSON: options});
+                        await postAction(action + '_complete', {id,response});
+                        if (register) await loadPasskeys(); else location.reload();
+                    } catch (err) { alert(err.message); }
+                };
+                const removePasskey = async (key) => {
+                    if (!confirm('移除 ' + key.label + '？')) return;
+                    await postAction('remove_passkey', {id:key.id});
+                    await loadPasskeys();
+                };
+                const testReport = async () => {
+                    try {
+                        const result = await postAction('send_test_daily_report', {notification:config.value.Notification});
+                        alert(result.success ? '日报已发送' : result.message);
+                    } catch (err) { alert(err.message); }
+                };
+                const previewCron = async (expression) => {
+                    try {
+                        const data = await postAction('preview_cron', {expression});
+                        alert(data.occurrences.map(at => new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})).join('\n'));
+                    } catch (err) { alert(err.message); }
+                };
+                const keyName = ref(''), keyControl = ref(false), widgetKeys = ref([]), newKey = ref('');
+                const loadKeys = async () => {
+                    const res = await fetch('?action=list_keys');
+                    if (res.ok) widgetKeys.value = (await res.json()).keys;
+                };
+                const createKey = async () => {
+                    const res = await fetch('?action=create_key', {method: 'POST', body: JSON.stringify({name: keyName.value, can_control: keyControl.value})});
+                    const data = await res.json();
+                    if (!res.ok) return alert(data.error?.message || '创建失败');
+                    newKey.value = data.token;
+                    keyName.value = '';
+                    keyControl.value = false;
+                    await loadKeys();
+                };
+                const revokeKey = async (key) => {
+                    if (!confirm('撤销 ' + key.name + ' 的访问权限？')) return;
+                    const res = await fetch('?action=revoke_key', {method:'POST', body:JSON.stringify({id:key.id})});
+                    if (!res.ok) return alert('撤销失败');
+                    newKey.value = '';
+                    await loadKeys();
+                };
                 const fetchConfig = async () => {
+                    await Promise.all([loadKeys(), loadPasskeys()]);
                     try {
                         const res = await fetch('?action=get_config');
                         const data = await res.json();
@@ -1488,6 +1606,7 @@
 
                         if (typeof data.enable_billing === 'undefined') data.enable_billing = false;
 
+                        for (const a of data.Accounts || []) a.policy = { mode:'simple', keepAlive:'', shutdownMode:'', report:'', ...a.policy };
                         config.value = data;
                     } catch (e) { console.error(e); }
                 };
@@ -1499,7 +1618,7 @@
                     try {
                         const res = await fetch('?action=save_config', { method: 'POST', body: JSON.stringify(config.value) });
                         const data = await res.json();
-                        if (data.success) { alert('配置已保存'); fetchData(); } else { alert('保存失败'); }
+                        if (data.success) { alert('配置已保存'); if (config.value.admin_password) location.reload(); else { await fetchConfig(); await fetchData(); } } else { alert(data.message || '保存失败'); }
                     } catch (e) { alert('保存请求失败'); }
                 };
 
@@ -1546,18 +1665,18 @@
                 };
 
                 const sendTestEmail = async () => {
-                    if (!config.value || !config.value.Notification.email) { alert('请先填写接收邮箱并保存配置'); return; }
-                    if (!confirm('发送测试邮件将使用已保存的配置。继续发送吗？')) { return; }
+                    if (!config.value || !config.value.Notification.email) { alert('请先填写接收邮箱'); return; }
+
                     sendingEmail.value = true;
                     try {
-                        const res = await fetch('?action=send_test_email', { method: 'POST', body: JSON.stringify({ email: config.value.Notification.email }) });
+                        const res = await fetch('?action=send_test_email', { method: 'POST', body: JSON.stringify({ email: config.value.Notification.email, smtp: config.value.Notification }) });
                         const data = await res.json();
                         if (data.success) { alert('邮件发送成功！'); } else { alert('邮件发送失败: ' + data.message); }
                     } catch (e) { alert('发送请求失败'); } finally { sendingEmail.value = false; }
                 };
 
                 const sendTestTelegram = async () => {
-                    if (!config.value || !config.value.Notification.telegram.token || !config.value.Notification.telegram.chat_id) { alert('请先填写Token和Chat ID，建议保存后再测试'); return; }
+                    if (!config.value || !config.value.Notification.telegram.chat_id) { alert('请先填写 Chat ID'); return; }
                     testingTelegram.value = true;
                     try {
                         const res = await fetch('?action=send_test_telegram', { method: 'POST', body: JSON.stringify({ telegram: config.value.Notification.telegram }) });
@@ -1567,7 +1686,7 @@
                 };
 
                 const sendTestWebhook = async () => {
-                    if (!config.value || !config.value.Notification.webhook.url) { alert('请先填写Webhook URL，建议保存后再测试'); return; }
+                    if (!config.value || !config.value.Notification.webhook.url) { alert('请先填写 Webhook URL'); return; }
                     testingWebhook.value = true;
                     try {
                         const res = await fetch('?action=send_test_webhook', { method: 'POST', body: JSON.stringify({ webhook: config.value.Notification.webhook }) });
@@ -1578,7 +1697,7 @@
 
                 const addAccount = () => {
                     if (!config.value.Accounts) config.value.Accounts = [];
-                    config.value.Accounts.push({ AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', schedule: { enabled: false, startTime: '', stopTime: '' } });
+                    config.value.Accounts.push({ policy: {}, AccessKeyId: '', AccessKeySecret: '', maxTraffic: 200, regionId: '', instanceId: '', remark: '', siteType: 'china', schedule: { enabled: false, startTime: '', stopTime: '' } });
                 };
 
                 const removeAccount = (index) => { if (confirm('确定删除该账号配置？')) config.value.Accounts.splice(index, 1); };
@@ -1598,6 +1717,8 @@
 
                 return {
                     statusData, loading, isAdmin, checkingLogin, showLoginModal, passwordInput, config, initialized, loadingCheckInit, setupData, criticalError,
+                    supportsPasskey, passkeys, usePasskey, removePasskey, previewCron, testReport,
+                    refreshAll, bulkRefreshing, widgetKeys, keyName, keyControl, newKey, createKey, revokeKey,
                     regionSearchFocus, aliyunRegions, refreshingMap, systemLogs, cronWarning,
                     showChartModal, chartLoading, chartMode, currentChartAccount, openChart, closeChart, switchChartMode, isChartEmpty,
                     isOperatingMap,
